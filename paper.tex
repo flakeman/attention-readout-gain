@@ -1,0 +1,414 @@
+\documentclass[11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{geometry}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\geometry{margin=1in}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{definition}{Definition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\newtheorem{remark}{Remark}
+\newtheorem{example}{Example}
+
+\lstdefinelanguage{Lean}{
+  morekeywords={universe,structure,where,def,theorem,by,intro,rw,calc,exact,fun,Type,Nat},
+  sensitive=true,
+  morecomment=[l]{--},
+  morestring=[b]"
+}
+\lstset{
+  language=Lean,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{gray},
+  columns=fullflexible,
+  breaklines=true,
+  frame=single,
+  xleftmargin=1em,
+  framexleftmargin=1em
+}
+
+\title{Attention Readout Gain:\\
+A Machine-Checked Composition Bound for Bounded Linear Maps\\
+over Natural-Number Seminorms in Lean~4}
+\author{Vladimir Kulanov}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We present a small, self-contained Lean~4 formalization of a basic stability
+property of neural readout pipelines: if an attention stage and a decoder stage
+are each modelled as bounded linear maps between seminormed carriers, then their
+composition is bounded, with gain equal to the product of the individual gains.
+The development introduces two structures, \texttt{NeuralSeminorm} (a carrier with
+addition, natural-number scaling, and a natural-number-valued norm satisfying the
+triangle inequality and exact homogeneity) and \texttt{BoundedLinear} (an additive,
+scale-equivariant map equipped with an explicit natural-number gain bound). We
+define composition of bounded linear maps, prove that it is again a bounded linear
+map whose gain is the product of the gains, and derive the theorem
+\texttt{attention\_readout\_gain}:
+$\|D(A(x))\|_C \le (g_D \cdot g_A)\,\|x\|_A$.
+The development uses only the Lean~4 core library, contains no \texttt{sorry},
+and builds with \texttt{lake build}. We discuss precisely what is and is not captured
+by this abstraction, in particular the gap between this linear, natural-number model
+and real softmax attention.
+\end{abstract}
+
+\section{Introduction and Motivation}
+
+Modern sequence models built on the Transformer architecture~\cite{vaswani2017attention}
+are pipelines of stages: embeddings, attention layers, feed-forward blocks, and a final
+readout (decoder) producing logits or predictions. A recurring question in robustness
+and stability analysis is how much a perturbation of the input can be amplified as it
+flows through this pipeline. The standard tool is a \emph{gain} or \emph{Lipschitz}
+bound for each stage, combined by the elementary fact that gains multiply under
+composition. For self-attention specifically, computing or even bounding such
+constants is non-trivial~\cite{kim2021lipschitz}.
+
+The multiplicative composition rule is mathematically elementary, yet in practice
+it is applied informally and frequently with subtle mismatches: the norm on the
+output of one stage must be the \emph{same} norm used on the input of the next,
+and the order of multiplication of gains must match the order of composition.
+A machine-checked statement forces these details to be explicit.
+
+This paper documents a minimal formalization in Lean~4~\cite{moura2021lean4} of
+exactly this rule, phrased for an ``attention'' stage followed by a ``decoder''
+stage. Our goals are modest and precise:
+\begin{enumerate}
+  \item to give an explicit, typed interface (\texttt{NeuralSeminorm},
+        \texttt{BoundedLinear}) in which a gain bound is a first-class piece of data;
+  \item to show that this interface is closed under composition, with the gain of the
+        composite computed as a product;
+  \item to state the resulting \emph{attention readout gain} inequality as a
+        standalone theorem.
+\end{enumerate}
+We emphasize at the outset that the model is linear and uses natural numbers for
+both scalars and norms; Section~\ref{sec:limitations} discusses the consequences.
+
+\section{Mathematical Model and Definitions}
+
+Throughout, $\mathbb{N} = \{0,1,2,\dots\}$ denotes the natural numbers, with the
+usual addition, multiplication, and order.
+
+\begin{definition}[Neural seminorm]
+A \emph{neural seminorm} on a type $S$ is a tuple
+$\mathcal{A} = (S, +_{\mathcal{A}}, \cdot_{\mathcal{A}}, \|\cdot\|_{\mathcal{A}})$
+consisting of
+\begin{itemize}
+  \item a binary operation $+_{\mathcal{A}} : S \times S \to S$,
+  \item a scaling operation $\cdot_{\mathcal{A}} : \mathbb{N} \times S \to S$,
+  \item a norm function $\|\cdot\|_{\mathcal{A}} : S \to \mathbb{N}$,
+\end{itemize}
+such that for all $x, y \in S$ and $n \in \mathbb{N}$:
+$$\|x +_{\mathcal{A}} y\|_{\mathcal{A}} \le \|x\|_{\mathcal{A}} + \|y\|_{\mathcal{A}}
+\qquad\text{(triangle inequality)},$$
+$$\|n \cdot_{\mathcal{A}} x\|_{\mathcal{A}} = n\,\|x\|_{\mathcal{A}}
+\qquad\text{(exact homogeneity)}.$$
+\end{definition}
+
+No algebraic laws (associativity, commutativity, identities) are imposed on
+$+_{\mathcal{A}}$ or $\cdot_{\mathcal{A}}$; the structure records only the operations
+and the two norm axioms. In particular $\|0 \cdot_{\mathcal{A}} x\|_{\mathcal{A}} = 0$
+for every $x$, so the norm is a seminorm-like quantity with values in $\mathbb{N}$.
+
+\begin{definition}[Bounded linear map]
+Let $\mathcal{A}$ on $S$ and $\mathcal{B}$ on $T$ be neural seminorms. A
+\emph{bounded linear map} $f : \mathcal{A} \to \mathcal{B}$ consists of a function
+$f : S \to T$ and a natural number $g_f \in \mathbb{N}$ (the \emph{gain}) such that
+for all $x, y \in S$ and $n \in \mathbb{N}$:
+$$f(x +_{\mathcal{A}} y) = f(x) +_{\mathcal{B}} f(y),$$
+$$f(n \cdot_{\mathcal{A}} x) = n \cdot_{\mathcal{B}} f(x),$$
+$$\|f(x)\|_{\mathcal{B}} \le g_f\,\|x\|_{\mathcal{A}}.$$
+\end{definition}
+
+The gain is \emph{data}, not a derived quantity: a bounded linear map carries a
+specific certified bound, which need not be the least such bound (the operator norm).
+
+\begin{definition}[Composition]
+Given bounded linear maps $a : \mathcal{A} \to \mathcal{B}$ (the \emph{attention})
+and $d : \mathcal{B} \to \mathcal{C}$ (the \emph{decoder}), their composition
+$d \circ a : \mathcal{A} \to \mathcal{C}$ has underlying function
+$x \mapsto d(a(x))$ and gain
+$$g_{d \circ a} := g_d \cdot g_a.$$
+\end{definition}
+
+\begin{lemma}[Composition is well defined]
+\label{lem:comp}
+$d \circ a$ is a bounded linear map $\mathcal{A} \to \mathcal{C}$.
+\end{lemma}
+
+\begin{proof}
+Additivity: $d(a(x +_{\mathcal{A}} y)) = d(a(x) +_{\mathcal{B}} a(y))
+= d(a(x)) +_{\mathcal{C}} d(a(y))$, using additivity of $a$ and then of $d$.
+Scale equivariance is identical with $n \cdot$ in place of $+$.
+For the bound, for every $x \in S$:
+\begin{align*}
+\|d(a(x))\|_{\mathcal{C}}
+  &\le g_d\,\|a(x)\|_{\mathcal{B}}
+     && \text{(bound for $d$ at $a(x)$)}\\
+  &\le g_d\,\bigl(g_a\,\|x\|_{\mathcal{A}}\bigr)
+     && \text{(bound for $a$; monotonicity of $g_d \cdot (-)$ on $\mathbb{N}$)}\\
+  &= (g_d\, g_a)\,\|x\|_{\mathcal{A}}
+     && \text{(associativity of multiplication on $\mathbb{N}$).}
+\end{align*}
+\end{proof}
+
+\section{Main Theorem and Proof Sketch}
+
+\begin{theorem}[Attention readout gain]
+\label{thm:main}
+Let $\mathcal{A}, \mathcal{B}, \mathcal{C}$ be neural seminorms on types $S, T, R$,
+let $a : \mathcal{A} \to \mathcal{B}$ and $d : \mathcal{B} \to \mathcal{C}$ be bounded
+linear maps, and let $x \in S$. Then
+$$\|d(a(x))\|_{\mathcal{C}} \;\le\; (g_d \cdot g_a)\,\|x\|_{\mathcal{A}}.$$
+\end{theorem}
+
+\begin{proof}[Proof sketch]
+By Lemma~\ref{lem:comp}, $d \circ a$ is a bounded linear map with gain $g_d \cdot g_a$
+and underlying function $x \mapsto d(a(x))$. Its bound field, instantiated at $x$,
+is literally the desired inequality.
+\end{proof}
+
+Several observations about the proof are worth recording.
+
+\begin{remark}[Which hypotheses are used]
+The inequality in Theorem~\ref{thm:main} depends only on the two \texttt{bounded}
+fields, monotonicity of multiplication on $\mathbb{N}$, and associativity. The
+triangle inequality, exact homogeneity, additivity, and scale equivariance are
+\emph{not} needed for the inequality itself; they are needed only so that the
+composite is again an object of the same structure (Lemma~\ref{lem:comp}), which makes
+the construction iterable.
+\end{remark}
+
+\begin{remark}[Order of gains]
+The composite gain is $g_d \cdot g_a$ (decoder first), mirroring the composition
+$d \circ a$. On $\mathbb{N}$ multiplication is commutative, so the order is
+immaterial numerically; but the formal statement fixes it syntactically, and the
+proof uses only associativity, not commutativity.
+\end{remark}
+
+\begin{corollary}[Deep stacks; informal]
+For a chain $f_L \circ \cdots \circ f_1$ of bounded linear maps with matching
+seminorms, iterating Lemma~\ref{lem:comp} gives a bounded linear map with gain
+$g_{f_L} \cdots g_{f_1}$. This corollary follows by induction from the formalized
+lemma but is \emph{not} itself stated in the Lean development.
+\end{corollary}
+
+\section{Formalization Architecture in Lean 4}
+
+The development is a single file \texttt{Proof.lean} using only the Lean~4 core
+library (no Mathlib). It is universe-polymorphic: the three carrier types live in
+independent universes \texttt{u}, \texttt{v}, \texttt{w}. Below, code is shown with
+the ASCII notations \texttt{->}, \texttt{forall}, \texttt{<=}, which Lean~4 accepts
+as synonyms of the Unicode symbols used in the source file.
+
+\subsection{The seminorm structure}
+
+\begin{lstlisting}
+structure NeuralSeminorm (S : Type u) where
+  add : S -> S -> S
+  scale : Nat -> S -> S
+  norm : S -> Nat
+  triangle : forall x y, norm (add x y) <= norm x + norm y
+  norm_scale : forall n x, norm (scale n x) = n * norm x
+\end{lstlisting}
+
+The operations and norm are fields of a structure rather than type-class instances.
+This allows several distinct seminorms on the same carrier type, which is important
+when the same tensor space is measured differently at different pipeline stages.
+
+\subsection{Bounded linear maps}
+
+\begin{lstlisting}
+structure BoundedLinear {S : Type u} {T : Type v}
+    (A : NeuralSeminorm S) (B : NeuralSeminorm T) where
+  toFun : S -> T
+  map_add : forall x y, toFun (A.add x y) = B.add (toFun x) (toFun y)
+  map_scale : forall n x, toFun (A.scale n x) = B.scale n (toFun x)
+  gain : Nat
+  bounded : forall x, B.norm (toFun x) <= gain * A.norm x
+\end{lstlisting}
+
+The structure is indexed by the seminorm \emph{structures} \texttt{A} and \texttt{B},
+not merely by the carrier types. Consequently, composing a map into \texttt{B} with a
+map out of a different seminorm \texttt{B'} on the same type is a type error: the
+norm-matching condition from the introduction is enforced by the type checker.
+
+\subsection{Composition}
+
+\begin{lstlisting}
+def BoundedLinear.comp {S : Type u} {T : Type v} {R : Type w}
+    {A : NeuralSeminorm S} {B : NeuralSeminorm T} {C : NeuralSeminorm R}
+    (decoder : BoundedLinear B C) (attention : BoundedLinear A B) :
+    BoundedLinear A C where
+  toFun := fun x => decoder.toFun (attention.toFun x)
+  map_add := by
+    intro x y
+    rw [attention.map_add, decoder.map_add]
+  map_scale := by
+    intro n x
+    rw [attention.map_scale, decoder.map_scale]
+  gain := decoder.gain * attention.gain
+  bounded := by
+    intro x
+    calc
+      C.norm (decoder.toFun (attention.toFun x))
+          <= decoder.gain * B.norm (attention.toFun x) := decoder.bounded _
+      _ <= decoder.gain * (attention.gain * A.norm x) :=
+            Nat.mul_le_mul_left _ (attention.bounded x)
+      _ = (decoder.gain * attention.gain) * A.norm x :=
+            (Nat.mul_assoc _ _ _).symm
+\end{lstlisting}
+
+The two algebraic fields are discharged by rewriting: after rewriting with
+\texttt{attention.map\_add} and then \texttt{decoder.map\_add}, both sides of the
+goal coincide and \texttt{rw} closes it by reflexivity. The \texttt{bounded} field is
+a three-step \texttt{calc} chain that mirrors the displayed computation in the proof
+of Lemma~\ref{lem:comp} line by line, using the core lemmas
+\texttt{Nat.mul\_le\_mul\_left} (left multiplication is monotone) and
+\texttt{Nat.mul\_assoc}.
+
+\subsection{The main theorem}
+
+\begin{lstlisting}
+theorem attention_readout_gain {S : Type u} {T : Type v} {R : Type w}
+    {A : NeuralSeminorm S} {B : NeuralSeminorm T} {C : NeuralSeminorm R}
+    (attention : BoundedLinear A B) (decoder : BoundedLinear B C) (x : S) :
+    C.norm (decoder.toFun (attention.toFun x)) <=
+      (decoder.gain * attention.gain) * A.norm x := by
+  exact (BoundedLinear.comp decoder attention).bounded x
+\end{lstlisting}
+
+The theorem takes its arguments in pipeline order (attention, then decoder), while
+\texttt{comp} takes them in function-composition order (decoder, then attention).
+The proof is a one-line projection: the \texttt{toFun} and \texttt{gain} fields of the
+composite unfold definitionally to \texttt{fun x => decoder.toFun (attention.toFun x)}
+and \texttt{decoder.gain * attention.gain}, so the type of the \texttt{bounded} field
+of the composite, after $\beta$-reduction, matches the stated goal and \texttt{exact}
+succeeds without further rewriting.
+
+\section{Examples and Limitations}
+\label{sec:limitations}
+
+\subsection{Examples}
+
+\begin{example}[Scalar channel]
+Take $S = \mathbb{N}$ with $x + y$ as addition, $n \cdot x = nx$ as scaling, and
+$\|x\| = x$. The triangle inequality holds with equality and
+$\|nx\| = nx = n\|x\|$. For any $k \in \mathbb{N}$, the map $x \mapsto kx$ is additive,
+scale-equivariant ($k(nx) = n(kx)$), and satisfies $\|kx\| = kx \le k\|x\|$, so it is
+a bounded linear map with gain $k$. Composing an ``attention'' with gain $k$ and a
+``decoder'' with gain $m$ yields $\|m(kx)\| \le (mk)\|x\|$, which here is tight.
+\end{example}
+
+\begin{example}[Fixed attention pattern with $\ell_1$ norm]
+Take $S = \mathbb{N}^n$ with componentwise addition and scaling and the $\ell_1$
+norm $\|x\|_1 = \sum_i x_i$, which satisfies both axioms (with equality in the
+triangle inequality, since entries are non-negative). A fixed attention pattern
+$W \in \mathbb{N}^{n\times n}$ acts by $x \mapsto Wx$; it is additive and
+scale-equivariant, and
+$$\|Wx\|_1 = \sum_j x_j \sum_i W_{ij} \le \Bigl(\max_j \sum_i W_{ij}\Bigr)\|x\|_1,$$
+so the maximal column sum is a valid gain. A readout $V \in \mathbb{N}^{m\times n}$
+similarly has gain $\max_j \sum_i V_{ij}$, and Theorem~\ref{thm:main} bounds the
+composite $x \mapsto V(Wx)$ by the product of the two column-sum maxima.
+(These examples are explained here mathematically; they are not instantiated in the
+Lean file.)
+\end{example}
+
+\subsection{Limitations}
+
+\begin{itemize}
+  \item \textbf{Linearity.} Real self-attention computes
+        $\mathrm{softmax}(QK^\top/\sqrt{d_k})V$, which is non-linear in the input
+        because queries, keys, and values all depend on it~\cite{vaswani2017attention}.
+        The \texttt{BoundedLinear} model captures attention only when the attention
+        pattern is held fixed (e.g.\ a frozen or linearized pattern), or as a local
+        linear approximation. Dot-product self-attention is in fact not globally
+        Lipschitz~\cite{kim2021lipschitz}, so no theorem of this form can apply to it
+        verbatim.
+  \item \textbf{Natural numbers.} Scalars and norms are in $\mathbb{N}$, not
+        $\mathbb{R}$. This excludes negative weights, fractional gains such as
+        $1/\sqrt{d_k}$, and real-valued norms such as $\ell_2$. A gain below $1$
+        (contraction) is expressible only as gain $0$, which forces every output to
+        have norm $0$.
+  \item \textbf{Weak algebra.} \texttt{NeuralSeminorm} imposes no module axioms on
+        \texttt{add} and \texttt{scale}. This makes the structure easy to
+        instantiate but means no general linear-algebraic theory can be developed
+        on top of it without further assumptions.
+  \item \textbf{Gain is an upper bound, not an operator norm.} The theorem certifies
+        the product of the \emph{supplied} gains; it says nothing about optimality,
+        and products of individual operator norms can substantially over-estimate
+        the operator norm of a composite.
+  \item \textbf{Two stages only.} The formal statement covers one attention stage and
+        one decoder. Deep stacks follow by iterating \texttt{comp}, but no
+        induction over lists of layers is formalized.
+\end{itemize}
+
+A natural extension is to port the structures to Mathlib's
+\texttt{SeminormedAddCommGroup} and \texttt{ContinuousLinearMap} over $\mathbb{R}$,
+where the analogous composition bound is available as
+$\|g \circ f\| \le \|g\|\,\|f\|$, and to combine it with Lipschitz bounds for
+modified attention mechanisms.
+
+\section{Verification and Reproducibility}
+
+The formalization consists of the single file \texttt{Proof.lean} shown in full in
+the previous sections. It depends only on the Lean~4 core library; no Mathlib or
+other external packages are required. To reproduce:
+\begin{enumerate}
+  \item Install Lean~4 via \texttt{elan}; the toolchain is pinned by the project's
+        \texttt{lean-toolchain} file.
+  \item From the project root, run
+\begin{lstlisting}[language={}]
+lake build
+\end{lstlisting}
+  \item The build completes without errors. The source contains \textbf{zero}
+        occurrences of \texttt{sorry} and declares no axioms, which can be confirmed
+        with \texttt{grep -n sorry Proof.lean} (no output).
+\end{enumerate}
+For additional assurance, one may append
+\begin{lstlisting}
+#print axioms attention_readout_gain
+\end{lstlisting}
+to the file to list every axiom on which the theorem depends. The proof consists of
+rewriting, a \texttt{calc} chain of core \texttt{Nat} lemmas, and a structure
+projection, and invokes no classical reasoning or quotient constructions explicitly.
+
+Since Lean's kernel re-checks every definition and proof term, the correctness of
+Theorem~\ref{thm:main} relative to the definitions in Section~2 rests only on the
+Lean kernel and the core library, not on the informal arguments in this paper.
+
+\begin{thebibliography}{9}
+
+\bibitem{vaswani2017attention}
+A.~Vaswani, N.~Shazeer, N.~Parmar, J.~Uszkoreit, L.~Jones, A.~N.~Gomez,
+{\L}.~Kaiser, and I.~Polosukhin.
+\newblock Attention is all you need.
+\newblock In \emph{Advances in Neural Information Processing Systems 30 (NeurIPS)},
+  2017.
+
+\bibitem{kim2021lipschitz}
+H.~Kim, G.~Papamakarios, and A.~Mnih.
+\newblock The {L}ipschitz constant of self-attention.
+\newblock In \emph{Proceedings of the 38th International Conference on Machine
+  Learning (ICML)}, PMLR 139, 2021.
+
+\bibitem{moura2021lean4}
+L.~de~Moura and S.~Ullrich.
+\newblock The {L}ean 4 theorem prover and programming language.
+\newblock In \emph{Automated Deduction -- CADE 28}, Lecture Notes in Computer
+  Science, vol.~12699, pp.~625--635. Springer, 2021.
+
+\end{thebibliography}
+
+\end{document}
